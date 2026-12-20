@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Shows one Claude Code subagent live, styled like Claude Code itself.
+
+Usage: claude-subagent <agent-xxx.jsonl> <agent_id> <agent_type>
+Renames its Herdr tab to "↳ <description>" while running and closes the tab
+a few seconds after the subagent finishes.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE = os.path.join(HERE, "state")
+HERDR = os.path.expanduser("~/.local/bin/herdr-app")
+HOME = os.path.expanduser("~")
+CLOSE_AFTER = 3  # seconds the finished state stays on screen
+
+ORANGE = "\033[38;2;215;119;87m"
+GREEN = "\033[38;2;78;186;101m"
+RED = "\033[38;2;255;107;128m"
+GRAY = "\033[38;2;153;153;153m"
+WHITE = "\033[38;2;255;255;255m"
+BOLD, DIM, RESET = "\033[1m", "\033[2m", "\033[0m"
+SPIN = "·✢✳✶✻✽✻✶✳✢"
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def width():
+    return max(40, shutil.get_terminal_size((100, 30)).columns)
+
+
+def herdr_do(cmd, payload):
+    try:
+        subprocess.run([HERDR, "do", cmd, json.dumps(payload)], capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def tilde(s):
+    return str(s).replace(HOME, "~")
+
+
+def one_line(s, n):
+    s = " ".join(tilde(s).split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+class Screen:
+    """Prints transcript blocks above a single live spinner line."""
+
+    def __init__(self):
+        self.status = ""
+
+    def clear_status(self):
+        if self.status:
+            sys.stdout.write("\r\033[K")
+            self.status = ""
+
+    def out(self, text=""):
+        self.clear_status()
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+    def spinner(self, text):
+        sys.stdout.write("\r\033[K" + text)
+        sys.stdout.flush()
+        self.status = text
+
+    def block(self, bullet, text, color=WHITE):
+        """A Claude-style "⏺ text" block, wrapped with a 2-space hanging indent."""
+        w = width() - 2
+        lines = []
+        for para in text.strip().split("\n"):
+            lines += textwrap.wrap(para, w) or [""]
+        self.out("")
+        for i, line in enumerate(lines):
+            self.out((f"{color}{bullet}{RESET} " if i == 0 else "  ") + line)
+
+
+def header(scr, title, kind, model, cwd):
+    w = min(width(), 72) - 2
+    rows = [
+        f"{ORANGE}✻{RESET} {BOLD}{one_line(title, w - 4)}{RESET}",
+        f"  {GRAY}{kind} subagent{(' · ' + model) if model else ''}{RESET}",
+        f"  {GRAY}{one_line(tilde(cwd), w - 4)}{RESET}" if cwd else None,
+    ]
+    strip = re.compile(r"\033\[[0-9;]*m")
+    scr.out(f"{ORANGE}╭{'─' * w}╮{RESET}")
+    for r in filter(None, rows):
+        pad = w - 1 - len(strip.sub("", r))
+        scr.out(f"{ORANGE}│{RESET} {r}{' ' * max(0, pad)}{ORANGE}│{RESET}")
+    scr.out(f"{ORANGE}╰{'─' * w}╯{RESET}")
+
+
+TOOL_ARG = {
+    "Bash": "command", "Read": "file_path", "Write": "file_path", "Edit": "file_path",
+    "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern", "WebFetch": "url",
+    "WebSearch": "query", "Agent": "description", "Task": "description", "Skill": "skill",
+}
+
+
+def tool_call(name, inp):
+    if not isinstance(inp, dict):
+        return f"{BOLD}{name}{RESET}"
+    key = TOOL_ARG.get(name)
+    arg = inp.get(key) if key else next((v for v in inp.values() if isinstance(v, str) and v), "")
+    short = name.split("__")[-1] if name.startswith("mcp__") else name
+    return f"{BOLD}{short}{RESET}({one_line(arg, width() - len(short) - 6)})" if arg else f"{BOLD}{short}{RESET}"
+
+
+def tool_result(scr, content, is_error):
+    if isinstance(content, list):
+        content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+    lines = [l for l in tilde(content or "").strip().split("\n") if l.strip()]
+    if not lines:
+        scr.out(f"  {GRAY}⎿  (No output){RESET}")
+        return
+    color = RED if is_error else GRAY
+    for i, line in enumerate(lines[:3]):
+        scr.out(f"  {color}{'⎿  ' if i == 0 else '   '}{one_line(line, width() - 6)}{RESET}")
+    if len(lines) > 3:
+        scr.out(f"  {GRAY}   … +{len(lines) - 3} lines{RESET}")
+
+
+class Transcript:
+    def __init__(self, scr):
+        self.scr = scr
+        self.tools = {}  # tool_use id -> name
+        self.first = True
+
+    def show(self, entry):
+        msg = entry.get("message") or {}
+        content = msg.get("content")
+        if entry.get("type") == "user":
+            parts = [{"type": "text", "text": content}] if isinstance(content, str) else (content or [])
+            for c in parts:
+                if c.get("type") == "tool_result":
+                    if self.tools.get(c.get("tool_use_id")) != "SubagentHandback":
+                        tool_result(self.scr, c.get("content"), c.get("is_error"))
+                elif c.get("type") == "text":
+                    text = REMINDER.sub("", c.get("text") or "").strip()
+                    if text:
+                        self.scr.out("")
+                        for i, line in enumerate(textwrap.wrap(text, width() - 4) or [""]):
+                            self.scr.out(f"{GRAY}{'>' if i == 0 else ' '} {line}{RESET}")
+                        self.first = False
+        elif entry.get("type") == "assistant":
+            for c in content or []:
+                if c.get("type") == "text" and c.get("text", "").strip():
+                    self.scr.block("⏺", c["text"])
+                elif c.get("type") == "tool_use":
+                    name = c.get("name") or "Tool"
+                    self.tools[c.get("id")] = name
+                    if name == "SubagentHandback":
+                        report = (c.get("input") or {}).get("message", "")
+                        self.scr.block("⏺", report or "Report sent", GREEN)
+                    else:
+                        self.scr.block("⏺", tool_call(name, c.get("input")), GREEN)
+
+
+def meta(path):
+    try:
+        with open(path[: -len(".jsonl")] + ".meta.json") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def main():
+    path, agent, kind = sys.argv[1], sys.argv[2], sys.argv[3]
+    cwd = sys.argv[4] if len(sys.argv) > 4 else ""
+    done_marker = os.path.join(STATE, f"{agent}.done")
+    tab_file = os.path.join(STATE, f"{agent}.tab")
+    sys.stdout.write("\033]0;Claude subagent\007\033[?25l")  # title; hide cursor
+    scr = Screen()
+    tr = Transcript(scr)
+
+    # Wait briefly for the description so the header can name the subagent.
+    start = time.time()
+    m = meta(path)
+    while not m.get("description") and time.time() - start < 2:
+        time.sleep(0.2)
+        m = meta(path)
+    title = m.get("description") or kind
+    header(scr, title, kind, m.get("model"), cwd)
+
+    tab, named, pos, buf, finished_at, tick = None, None, 0, "", None, 0
+    while True:
+        if tab is None and os.path.exists(tab_file):
+            tab = open(tab_file).read().strip() or None
+        m = meta(path)
+        title = m.get("description") or title
+        if tab and named != title:
+            herdr_do("tab.rename", {"id": tab, "name": f"↳ {title}"})
+            named = title
+        if os.path.exists(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            buf += chunk
+            *lines, buf = buf.split("\n")
+            for line in lines:
+                try:
+                    tr.show(json.loads(line))
+                except (ValueError, AttributeError):
+                    continue
+        if os.path.exists(done_marker) or m.get("finished"):
+            finished_at = finished_at or time.time()
+            if time.time() - finished_at > 1.0:  # let the last lines land
+                break
+        tick += 1
+        secs = int(time.time() - start)
+        scr.spinner(f"{ORANGE}{SPIN[tick % len(SPIN)]} Working…{RESET} {GRAY}({secs}s){RESET}")
+        time.sleep(0.15)
+
+    secs = int(time.time() - start)
+    scr.out("")
+    scr.out(f"{GREEN}⏺{RESET} {BOLD}Done{RESET} {GRAY}({secs}s){RESET}")
+    if tab:
+        herdr_do("tab.rename", {"id": tab, "name": f"✓ {title}"})
+    for left in range(CLOSE_AFTER, 0, -1):
+        scr.spinner(f"{GRAY}  Closing this tab in {left}s…{RESET}")
+        time.sleep(1)
+    for f in (done_marker, tab_file):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    sys.stdout.write("\033[?25h")
+    if tab:
+        herdr_do("tab.close", {"id": tab, "confirmed": True})
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.stdout.write("\033[?25h")
